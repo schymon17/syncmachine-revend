@@ -37,6 +37,12 @@ kupony i aktualizacje agenta przychodzą.
   katalog nie jest importowana.
 - **Kupony** – pula `printer_barcode` uzupełniana do 50, bez numerów użytych lub drukowanych.
 - **Polecenia z panelu** co 60 s (`POST {agentBaseUrl}/commands`): agent zgłasza pulę kuponów (liczba i 5 najbliższych kodów) i odbiera polecenia; wynik odsyła na `commands/{id}/result`. Jedyne polecenie, `clear_coupon_pool` (przycisk „Usuń stare kody kuponów” w zakładce Serwis maszyny), usuwa całą pulę `printer_barcode`, zeruje `command.printer_barcode` i od razu pobiera nowe kody – na maszynie skopiowanej z innej zostają kody tamtej maszyny, które Kaucja odrzuca jako wygasłe.
+  Polecenia mogą nieść `params`. `find_transactions` (karta „Transakcje na maszynie” w zakładce Serwis) szuka
+  w `user_transaction` po numerze kuponu (`coupon`) albo po `dateline` (`fromTs`–`toTs`, unix) i odsyła najwyżej
+  200 transakcji: kupon, czas, liczba przyjętych i odrzuconych, wartość w groszach, czy zakończona i czy agent ją
+  już wysyłał; niczego nie zmienia. `resend_transactions` kolejkuje jeszcze raz zakończone transakcje o kuponach
+  z `coupons` (najwyżej 50), także te sprzed startu agenta; pominięte wracają z powodem (`not_found`, `unfinished`,
+  `coupon_too_long`).
 - **Reklamy** co 5 min (`/adverts`): pliki do folderów www maszyny (domyślnie
   `C:\phpStudy\PHPTutorial\WWW\downadpic\img` i `...\advideo\video`, przy instalacji
   przejmowane z konfiguracji agenta PHP), ścieżki do `machineinformation.p_down0–4`
