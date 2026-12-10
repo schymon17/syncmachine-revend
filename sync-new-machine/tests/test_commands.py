@@ -3,7 +3,7 @@ from __future__ import annotations
 from revend_sync import catalog, commands
 
 from .fake_api import MACHINE_ID
-from .mysql_support import requires_mysql
+from .mysql_support import insert_item, requires_mysql
 from .test_machine_db import config_for
 
 
@@ -118,3 +118,95 @@ def test_rejected_messages_are_reported_and_resent_on_command(machine, api, clie
     result = api.got("agent/result")[0]
     assert result["status"] == "done" and result["result"] == {"requeued": 1}
     assert store.stats()["dead"] == 0 and [m.id for m in store.due()] == [message_id]
+
+
+@requires_mysql
+def test_a_search_lists_machine_transactions_by_coupon_or_dates(machine, api, client, store):
+    db, _ = machine
+    seed_pool(db, [])
+    insert_item(db, "9939000000001", 1000, done=2)
+    insert_item(db, "9939000000001", 1010, done=2, status="33")
+    insert_item(db, "9939000000002", 2000, done=2)
+    insert_item(db, "9939000000003", 2500, done=0)  # still in progress
+    insert_item(db, "non", 2600, done=2)  # no coupon: not a transaction to look for
+    insert_item(db, "9939000000004", 9000, done=2)
+    config = config_for(api.base, db)
+
+    api.commands = [{"id": 20, "type": "find_transactions", "params": {"coupon": "9939000000001"}}]
+    assert commands.poll(client, db, config, store) == 1
+    result = api.got("agent/result")[0]
+    assert result["status"] == "done"
+    [found] = result["result"]["transactions"]
+    assert found["coupon"] == "9939000000001"
+    assert (found["accepted"], found["rejected"], found["total"]) == (1, 1, 50)
+    assert found["finished"] is True and found["agentSent"] is False
+    assert result["result"]["truncated"] is False
+
+    api.commands = [{"id": 21, "type": "find_transactions", "params": {"fromTs": 1005, "toTs": 3000}}]
+    commands.poll(client, db, config, store)
+    listed = api.got("agent/result")[1]["result"]["transactions"]
+    # A transaction with one row in the range comes back whole.
+    assert [(t["coupon"], t["accepted"] + t["rejected"], t["finished"]) for t in listed] == [
+        ("9939000000001", 2, True),
+        ("9939000000002", 1, True),
+        ("9939000000003", 1, False),
+    ]
+
+    api.commands = [{"id": 22, "type": "find_transactions", "params": {}}]
+    commands.poll(client, db, config, store)
+    assert api.got("agent/result")[2]["status"] == "failed"
+    # Searching changes nothing on the machine or in the outbox.
+    assert store.due() == []
+
+
+@requires_mysql
+def test_a_long_search_is_cut_and_says_so(machine, api, client, store, monkeypatch):
+    db, _ = machine
+    seed_pool(db, [])
+    for n in range(4):
+        insert_item(db, f"993900000010{n}", 1000 + n, done=2)
+    monkeypatch.setattr(commands, "FIND_LIMIT", 3)
+
+    api.commands = [{"id": 23, "type": "find_transactions", "params": {"fromTs": 0, "toTs": 5000}}]
+    commands.poll(client, db, config_for(api.base, db), store)
+
+    result = api.got("agent/result")[0]["result"]
+    assert len(result["transactions"]) == 3 and result["truncated"] is True
+
+
+@requires_mysql
+def test_resending_queues_finished_transactions_and_reports_the_rest(machine, api, client, store):
+    db, _ = machine
+    seed_pool(db, [])
+    insert_item(db, "9939000000001", 1000, done=2)
+    insert_item(db, "9939000000001", 1010, done=2)
+    insert_item(db, "9939000000003", 2500, done=0)
+    config = config_for(api.base, db)
+
+    api.commands = [
+        {
+            "id": 24,
+            "type": "resend_transactions",
+            "params": {"coupons": ["9939000000001", "9939000000003", "9939000000009", "9939000000001"]},
+        }
+    ]
+    assert commands.poll(client, db, config, store) == 1
+
+    result = api.got("agent/result")[0]
+    assert result["status"] == "done"
+    assert result["result"] == {
+        "queued": 1,
+        "skipped": [
+            {"coupon": "9939000000003", "reason": "unfinished"},
+            {"coupon": "9939000000009", "reason": "not_found"},
+        ],
+    }
+    [message] = store.due()
+    assert message.kind == "trans" and message.url == config.url("trans")
+    assert b"9939000000001" in message.body and b"9939000000003" not in message.body
+    assert store.sent_transaction("9939000000001") is not None
+
+    # The search now shows the agent has sent it.
+    api.commands = [{"id": 25, "type": "find_transactions", "params": {"coupon": "9939000000001"}}]
+    commands.poll(client, db, config, store)
+    assert api.got("agent/result")[1]["result"]["transactions"][0]["agentSent"] is True
